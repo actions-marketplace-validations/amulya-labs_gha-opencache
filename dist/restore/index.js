@@ -92487,19 +92487,23 @@ async function resolveCompressionMethod(options) {
     else if (method === 'zstd') {
         level = options.level ?? constants_1.DEFAULT_ZSTD_LEVEL;
         // zstd supports levels 1-19 (and up to 22 with --ultra)
-        if (level < 1 || level > 19) {
-            core.warning(`Invalid zstd compression level ${level}, clamping to valid range (1-19)`);
-            level = Math.max(1, Math.min(19, level));
+        const clampedLevel = Math.max(1, Math.min(19, level));
+        if (clampedLevel !== level) {
+            core.warning(`Invalid zstd compression level ${level} (valid: 1-19). Using ${clampedLevel}.\n` +
+                `Tip: Lower (1-3) = faster, higher (10-19) = better compression.`);
         }
+        level = clampedLevel;
     }
     else {
         // gzip
         level = options.level ?? constants_1.DEFAULT_GZIP_LEVEL;
         // gzip supports levels 1-9
-        if (level < 1 || level > 9) {
-            core.warning(`Invalid gzip compression level ${level}, clamping to valid range (1-9)`);
-            level = Math.max(1, Math.min(9, level));
+        const clampedLevel = Math.max(1, Math.min(9, level));
+        if (clampedLevel !== level) {
+            core.warning(`Invalid gzip compression level ${level} (valid: 1-9). Using ${clampedLevel}.\n` +
+                `Tip: Lower (1-3) = faster, higher (7-9) = better compression.`);
         }
+        level = clampedLevel;
     }
     return { method, level };
 }
@@ -93150,6 +93154,7 @@ const core = __importStar(__nccwpck_require__(37484));
 const factory_1 = __nccwpck_require__(35759);
 const actionUtils_1 = __nccwpck_require__(8270);
 const constants_1 = __nccwpck_require__(27242);
+const containerWarnings_1 = __nccwpck_require__(57359);
 async function restoreCache(stateProvider) {
     const inputs = (0, actionUtils_1.getRestoreInputs)();
     const { owner, repo } = (0, actionUtils_1.getRepoInfo)();
@@ -93168,6 +93173,8 @@ async function restoreCache(stateProvider) {
     const result = await storage.resolve(inputs.key, inputs.restoreKeys);
     if (!result.entry) {
         core.info('Cache not found');
+        // Warn if likely misconfigured container cache path
+        (0, containerWarnings_1.maybeWarnContainerConfig)(inputs);
         if (inputs.failOnCacheMiss) {
             throw new Error(`Cache not found for key: ${inputs.key}`);
         }
@@ -94046,7 +94053,7 @@ class GCSLockManager {
                 await this.sleep(delay);
                 delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
             }
-            catch (err) {
+            catch (_err) {
                 // Handle transient errors
                 retries++;
                 await this.sleep(delay);
@@ -94491,8 +94498,7 @@ class FileIndexStore {
                 }
                 return rebuiltIndex;
             }
-            // Unknown error - log and propagate
-            core.warning(`Unexpected error loading cache index from ${this.indexPath}: ${error}`);
+            // Unknown error - propagate so the error message becomes the failure reason in the caller
             throw new Error(`Failed to load cache index from ${this.indexPath}: ${error.message || error}`);
         }
     }
@@ -94762,7 +94768,7 @@ async function cleanupTempFiles(archivesDir) {
         }
     }
     catch (err) {
-        core.warning(`Failed to clean up temp files in ${archivesDir}: ${err}`);
+        core.debug(`Failed to clean up temp files in ${archivesDir}: ${err}`);
     }
     return deletedCount;
 }
@@ -95366,18 +95372,29 @@ async function readManifest(archivePath) {
         const manifest = JSON.parse(content);
         // Basic validation
         if (!manifest.version || !manifest.key || !manifest.archiveFilename) {
-            core.warning(`Invalid manifest format: ${manifestPath}`);
+            const missing = [];
+            if (!manifest.version)
+                missing.push('version');
+            if (!manifest.key)
+                missing.push('key');
+            if (!manifest.archiveFilename)
+                missing.push('archiveFilename');
+            core.warning(`Invalid manifest format: ${manifestPath}\n` +
+                `Missing fields: ${missing.join(', ')}\n` +
+                `Cache entry will be ignored. To fix: rm ${manifestPath}`);
             return undefined;
         }
         // Version validation
         if (manifest.version !== constants_1.MANIFEST_VERSION) {
-            core.warning(`Incompatible manifest version: ${manifest.version} (expected: ${constants_1.MANIFEST_VERSION}): ${manifestPath}`);
+            core.warning(`Incompatible manifest version: ${manifest.version} (expected: ${constants_1.MANIFEST_VERSION}): ${manifestPath}\n` +
+                `Cache entry will be ignored. Re-save cache to update to current version.`);
             return undefined;
         }
         return manifest;
     }
     catch (err) {
-        core.warning(`Failed to read manifest ${manifestPath}: ${err}`);
+        core.warning(`Failed to read manifest ${manifestPath}: ${err}\n` +
+            `Cache entry will not be available. Consider removing corrupted file: rm ${manifestPath}`);
         return undefined;
     }
 }
@@ -95901,7 +95918,7 @@ class S3LockManager {
                 await this.sleep(delay);
                 delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
             }
-            catch (err) {
+            catch (_err) {
                 // Handle transient errors
                 retries++;
                 await this.sleep(delay);
@@ -96310,16 +96327,12 @@ function parseTtlDays() {
         return constants_1.DEFAULT_TTL_DAYS;
     }
     const trimmed = value.trim();
-    if (!isStrictInteger(trimmed)) {
-        core.warning(`Invalid ttl-days '${value}'. Must be a valid integer >= 0. Using default of ${constants_1.DEFAULT_TTL_DAYS}.`);
+    if (!isStrictInteger(trimmed) || parseInt(trimmed, 10) < 0) {
+        core.warning(`Invalid ttl-days '${value}'. Must be non-negative integer. Using ${constants_1.DEFAULT_TTL_DAYS}.\n` +
+            `Tip: Use 0 for no expiration.`);
         return constants_1.DEFAULT_TTL_DAYS;
     }
-    const days = parseInt(trimmed, 10);
-    if (days < 0) {
-        core.warning(`Invalid ttl-days '${value}'. Must be >= 0. Using default of ${constants_1.DEFAULT_TTL_DAYS}.`);
-        return constants_1.DEFAULT_TTL_DAYS;
-    }
-    return days;
+    return parseInt(trimmed, 10);
 }
 /**
  * Parse max cache size from input
@@ -96330,16 +96343,12 @@ function parseMaxCacheSizeGb() {
         return constants_1.DEFAULT_MAX_CACHE_SIZE_GB;
     }
     const trimmed = value.trim();
-    if (!isStrictNumber(trimmed)) {
-        core.warning(`Invalid max-cache-size-gb '${value}'. Must be a valid number >= 0. Using default of ${constants_1.DEFAULT_MAX_CACHE_SIZE_GB}.`);
+    if (!isStrictNumber(trimmed) || parseFloat(trimmed) < 0) {
+        core.warning(`Invalid max-cache-size-gb '${value}'. Must be non-negative number. Using ${constants_1.DEFAULT_MAX_CACHE_SIZE_GB}.\n` +
+            `Tip: Use 0 for unlimited cache size.`);
         return constants_1.DEFAULT_MAX_CACHE_SIZE_GB;
     }
-    const size = parseFloat(trimmed);
-    if (size < 0) {
-        core.warning(`Invalid max-cache-size-gb '${value}'. Must be >= 0. Using default of ${constants_1.DEFAULT_MAX_CACHE_SIZE_GB}.`);
-        return constants_1.DEFAULT_MAX_CACHE_SIZE_GB;
-    }
-    return size;
+    return parseFloat(trimmed);
 }
 /**
  * Parse storage provider type
@@ -96402,7 +96411,9 @@ function getInputs() {
     const lookupOnly = core.getBooleanInput(constants_1.Inputs.LookupOnly);
     const saveAlways = core.getBooleanInput(constants_1.Inputs.SaveAlways);
     const storageProvider = parseStorageProvider();
-    const cachePath = core.getInput(constants_1.Inputs.CachePath) || (0, constants_1.getDefaultCachePath)();
+    const cachePathInput = core.getInput(constants_1.Inputs.CachePath);
+    const isExplicitCachePath = !!cachePathInput;
+    const cachePath = cachePathInput || (0, constants_1.getDefaultCachePath)();
     const s3 = parseS3Inputs();
     const gcs = parseGCSInputs();
     const compression = parseCompressionOptions();
@@ -96420,6 +96431,7 @@ function getInputs() {
         saveAlways,
         storageProvider,
         cachePath,
+        isExplicitCachePath,
         s3,
         gcs,
         compression,
@@ -96434,7 +96446,9 @@ function getRestoreInputs() {
     const failOnCacheMiss = core.getBooleanInput(constants_1.Inputs.FailOnCacheMiss);
     const lookupOnly = core.getBooleanInput(constants_1.Inputs.LookupOnly);
     const storageProvider = parseStorageProvider();
-    const cachePath = core.getInput(constants_1.Inputs.CachePath) || (0, constants_1.getDefaultCachePath)();
+    const cachePathInput = core.getInput(constants_1.Inputs.CachePath);
+    const isExplicitCachePath = !!cachePathInput;
+    const cachePath = cachePathInput || (0, constants_1.getDefaultCachePath)();
     const s3 = parseS3Inputs();
     const gcs = parseGCSInputs();
     // Validate provider-specific inputs
@@ -96448,6 +96462,7 @@ function getRestoreInputs() {
         lookupOnly,
         storageProvider,
         cachePath,
+        isExplicitCachePath,
         s3,
         gcs,
     };
@@ -96456,7 +96471,9 @@ function getSaveInputs() {
     const key = core.getInput(constants_1.Inputs.Key, { required: true });
     const paths = core.getInput(constants_1.Inputs.Path, { required: true }).split('\n').filter(Boolean);
     const storageProvider = parseStorageProvider();
-    const cachePath = core.getInput(constants_1.Inputs.CachePath) || (0, constants_1.getDefaultCachePath)();
+    const cachePathInput = core.getInput(constants_1.Inputs.CachePath);
+    const isExplicitCachePath = !!cachePathInput;
+    const cachePath = cachePathInput || (0, constants_1.getDefaultCachePath)();
     const s3 = parseS3Inputs();
     const gcs = parseGCSInputs();
     const compression = parseCompressionOptions();
@@ -96465,7 +96482,18 @@ function getSaveInputs() {
     // Validate provider-specific inputs
     validateS3Inputs(storageProvider, s3);
     validateGCSInputs(storageProvider, gcs);
-    return { key, paths, storageProvider, cachePath, s3, gcs, compression, ttlDays, maxCacheSizeGb };
+    return {
+        key,
+        paths,
+        storageProvider,
+        cachePath,
+        isExplicitCachePath,
+        s3,
+        gcs,
+        compression,
+        ttlDays,
+        maxCacheSizeGb,
+    };
 }
 function getRepoInfo() {
     const repository = process.env.GITHUB_REPOSITORY || '';
@@ -96568,6 +96596,319 @@ function createSaveStorageConfig(inputs, owner, repo) {
         },
         ...baseConfig,
     };
+}
+
+
+/***/ }),
+
+/***/ 16479:
+/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.isRunningInContainer = isRunningInContainer;
+exports.isPathOnMountedVolume = isPathOnMountedVolume;
+const fs = __importStar(__nccwpck_require__(79896));
+const path = __importStar(__nccwpck_require__(16928));
+/**
+ * Detect if the current process is running inside a container.
+ * Uses multiple detection methods for reliability across different container runtimes.
+ *
+ * @returns true if running in a container, false otherwise
+ */
+function isRunningInContainer() {
+    // Fast path: check environment variables first (instant check)
+    if (process.env.KUBERNETES_SERVICE_HOST)
+        return true;
+    if (process.env.CONTAINER || process.env.container)
+        return true;
+    // Check for Docker marker file
+    if (fs.existsSync('/.dockerenv'))
+        return true;
+    // Check for Podman marker file
+    if (fs.existsSync('/run/.containerenv'))
+        return true;
+    // Check cgroup for container signatures (works for Docker, Kubernetes, containerd, etc.)
+    try {
+        const cgroup = fs.readFileSync('/proc/1/cgroup', 'utf8');
+        if (/docker|kubepods|containerd|lxc|buildkit/i.test(cgroup))
+            return true;
+    }
+    catch {
+        // Not on Linux or no access - likely not a container
+    }
+    return false;
+}
+/**
+ * Parse mount information from /proc/self/mountinfo
+ *
+ * @returns Array of mount information, or empty array if unable to parse
+ */
+function parseMountInfo() {
+    try {
+        const mountinfo = fs.readFileSync('/proc/self/mountinfo', 'utf8');
+        const mounts = [];
+        for (const line of mountinfo.split('\n')) {
+            if (!line.trim())
+                continue;
+            // Format: mountid parentid major:minor root mountpoint options - fstype source options
+            const parts = line.split(' ');
+            if (parts.length < 7)
+                continue;
+            const mountPoint = parts[4];
+            const sepIndex = parts.indexOf('-');
+            // Ensure we have both fsType and source fields after the separator
+            if (sepIndex === -1 || sepIndex + 2 >= parts.length)
+                continue;
+            const fsType = parts[sepIndex + 1];
+            mounts.push({
+                mountPoint,
+                fsType,
+            });
+        }
+        return mounts;
+    }
+    catch {
+        // Unable to read mountinfo (not Linux, permission denied, etc.)
+        return [];
+    }
+}
+/**
+ * Check if a path is on a mounted volume (not container's ephemeral filesystem).
+ *
+ * This is useful for detecting if a cache path in a container is properly mounted
+ * as a volume, which is required for persistence between container runs.
+ *
+ * @param targetPath The path to check
+ * @returns 'mounted' if path is on a bind mount, 'not-mounted' if on ephemeral filesystem, 'unknown' if unable to detect
+ */
+function isPathOnMountedVolume(targetPath) {
+    const mounts = parseMountInfo();
+    if (mounts.length === 0)
+        return 'unknown'; // Can't read mountinfo
+    // Normalize path to absolute
+    const normalizedPath = path.resolve(targetPath);
+    // Find the longest matching mount point (most specific)
+    let bestMatch = null;
+    let bestMatchLength = 0;
+    for (const mount of mounts) {
+        // Skip overlay/tmpfs (container's ephemeral filesystem)
+        if (mount.fsType === 'overlay' || mount.fsType === 'tmpfs')
+            continue;
+        // Check if path is under this mount, ensuring we match at path boundaries
+        // to avoid false positives (e.g., /srv shouldn't match /service)
+        let isUnderMount = false;
+        if (mount.mountPoint === '/') {
+            // Root mount: any absolute path is under this mount
+            isUnderMount = path.isAbsolute(normalizedPath);
+        }
+        else if (normalizedPath.startsWith(mount.mountPoint)) {
+            isUnderMount =
+                normalizedPath.length === mount.mountPoint.length ||
+                    normalizedPath[mount.mountPoint.length] === '/';
+        }
+        if (isUnderMount && mount.mountPoint.length > bestMatchLength) {
+            bestMatch = mount;
+            bestMatchLength = mount.mountPoint.length;
+        }
+    }
+    // If we found a non-overlay, non-tmpfs mount, it's persistent storage
+    // This includes bind mounts, device mounts (ext4, xfs), and network mounts (nfs, cifs)
+    if (bestMatch)
+        return 'mounted';
+    // Path is on overlay/tmpfs (ephemeral container filesystem)
+    // Note: In GitHub Actions containers, the root filesystem ("/") is typically overlay/tmpfs
+    // and is correctly treated as ephemeral. This function returns 'not-mounted' for paths
+    // that don't have an explicit non-ephemeral mount point.
+    return 'not-mounted';
+}
+
+
+/***/ }),
+
+/***/ 57359:
+/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.maybeWarnContainerConfig = maybeWarnContainerConfig;
+const core = __importStar(__nccwpck_require__(37484));
+const containerDetection_1 = __nccwpck_require__(16479);
+/**
+ * Emit a warning if running in a container with a likely misconfigured cache path.
+ *
+ * This helps users diagnose cache misses caused by:
+ * - Using default cache path in containers (v1 to v2 upgrade issue)
+ * - Setting explicit cache-path but forgetting to mount it as a volume
+ * - Typos in cache-path or volume mount configuration
+ *
+ * The warning is only emitted when:
+ * 1. Running inside a container (detected via multiple methods)
+ * 2. Using local storage provider (remote providers don't need volume mounts)
+ * 3. Experiencing a cache miss (no warning if cache is working)
+ *
+ * @param inputs Restore inputs containing storage provider, cache path, and configuration
+ */
+function maybeWarnContainerConfig(inputs) {
+    // Only warn for local storage in containers
+    if (inputs.storageProvider !== 'local')
+        return;
+    if (!(0, containerDetection_1.isRunningInContainer)())
+        return;
+    const mountStatus = (0, containerDetection_1.isPathOnMountedVolume)(inputs.cachePath);
+    if (inputs.isExplicitCachePath) {
+        // User explicitly set cache-path but still got cache miss
+        let message = `Cache miss in container using cache path: ${inputs.cachePath}\n\n`;
+        switch (mountStatus) {
+            case 'not-mounted':
+                message +=
+                    '❌ This path does NOT appear to be mounted as a volume!\n' +
+                        "The cache is stored in the container's ephemeral filesystem and\n" +
+                        'will be lost when the container exits.\n\n' +
+                        'Add a volume mount in your workflow:\n' +
+                        '  container:\n' +
+                        '    volumes:\n' +
+                        `      - ${inputs.cachePath}:${inputs.cachePath}\n\n` +
+                        'Ensure the host directory exists and has correct permissions.';
+                break;
+            case 'mounted':
+                message +=
+                    '✅ Path appears to be mounted as a volume.\n' +
+                        'If this is the first run, this cache miss is expected.\n' +
+                        'Otherwise, verify:\n' +
+                        '1. The host directory exists and has correct permissions\n' +
+                        '2. The cache key matches previous runs\n' +
+                        '3. The volume mount paths are correct in your workflow';
+                break;
+            case 'unknown':
+                message +=
+                    '⚠️  Unable to detect mount status. Please verify:\n' +
+                        '1. The cache path is mounted as a volume\n' +
+                        '2. The volume mount paths match exactly\n' +
+                        '  container:\n' +
+                        '    volumes:\n' +
+                        `      - ${inputs.cachePath}:${inputs.cachePath}\n\n` +
+                        '3. The host directory exists and has correct permissions';
+                break;
+        }
+        message += '\n\nSee: https://github.com/amulya-labs/gha-opencache/blob/main/docs/DOCKER.md';
+        // Use appropriate severity based on mount status
+        if (mountStatus === 'mounted') {
+            core.info(message); // Reassurance - everything is OK
+        }
+        else if (mountStatus === 'not-mounted') {
+            core.warning(message); // Problem detected
+        }
+        else {
+            core.notice(message); // Unknown status - verification needed
+        }
+    }
+    else {
+        // User is using default path (common v1→v2 upgrade issue)
+        let message = `Cache miss in container using default cache path: ${inputs.cachePath}\n\n` +
+            'Container filesystems are isolated - the default cache path is inside\n' +
+            'the container and will not persist between jobs. Common causes:\n' +
+            '- Upgrading from v1 (which used /srv/gha-cache by default)\n' +
+            '- No cache-path input specified\n\n' +
+            'To fix, add an explicit cache-path with a mounted volume:\n\n' +
+            '  - uses: amulya-labs/gha-opencache@v2\n' +
+            '    with:\n' +
+            '      cache-path: /srv/gha-cache  # or your preferred path\n\n' +
+            '  container:\n' +
+            '    volumes:\n' +
+            '      - /srv/gha-cache:/srv/gha-cache\n\n' +
+            'See: https://github.com/amulya-labs/gha-opencache/blob/main/docs/DOCKER.md';
+        // Prepend status-specific information and choose appropriate severity
+        if (mountStatus === 'not-mounted') {
+            message =
+                `❌ Default cache path does NOT appear to be mounted as a volume (detected: ${mountStatus}).\n\n` +
+                    message;
+            core.warning(message);
+        }
+        else if (mountStatus === 'mounted') {
+            message =
+                `✅ Default cache path appears to be mounted as a volume (detected: ${mountStatus}).\n` +
+                    'You are still using the default cache path inside a container; for clarity and portability,\n' +
+                    'consider setting an explicit cache-path with a corresponding volume mount.\n\n' +
+                    message;
+            core.info(message);
+        }
+        else {
+            message =
+                `⚠️  Unable to determine if the default cache path is mounted as a volume (detected: ${mountStatus}).\n` +
+                    'Please verify your volume mounts and consider using an explicit cache-path.\n\n' +
+                    message;
+            core.notice(message);
+        }
+    }
 }
 
 

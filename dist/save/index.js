@@ -92487,19 +92487,23 @@ async function resolveCompressionMethod(options) {
     else if (method === 'zstd') {
         level = options.level ?? constants_1.DEFAULT_ZSTD_LEVEL;
         // zstd supports levels 1-19 (and up to 22 with --ultra)
-        if (level < 1 || level > 19) {
-            core.warning(`Invalid zstd compression level ${level}, clamping to valid range (1-19)`);
-            level = Math.max(1, Math.min(19, level));
+        const clampedLevel = Math.max(1, Math.min(19, level));
+        if (clampedLevel !== level) {
+            core.warning(`Invalid zstd compression level ${level} (valid: 1-19). Using ${clampedLevel}.\n` +
+                `Tip: Lower (1-3) = faster, higher (10-19) = better compression.`);
         }
+        level = clampedLevel;
     }
     else {
         // gzip
         level = options.level ?? constants_1.DEFAULT_GZIP_LEVEL;
         // gzip supports levels 1-9
-        if (level < 1 || level > 9) {
-            core.warning(`Invalid gzip compression level ${level}, clamping to valid range (1-9)`);
-            level = Math.max(1, Math.min(9, level));
+        const clampedLevel = Math.max(1, Math.min(9, level));
+        if (clampedLevel !== level) {
+            core.warning(`Invalid gzip compression level ${level} (valid: 1-9). Using ${clampedLevel}.\n` +
+                `Tip: Lower (1-3) = faster, higher (7-9) = better compression.`);
         }
+        level = clampedLevel;
     }
     return { method, level };
 }
@@ -93176,7 +93180,9 @@ async function saveCache(stateProvider) {
     }
     catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        core.warning(`Failed to save cache: ${errorMessage}`);
+        core.warning(`Failed to save cache after restore: ${errorMessage}\n` +
+            `Key: ${primaryKey}\n` +
+            `This cache will not be available for future workflow runs.`);
         return { saved: false, key: primaryKey };
     }
 }
@@ -93195,7 +93201,9 @@ async function saveCacheOnly() {
     }
     catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        core.warning(`Failed to save cache: ${errorMessage}`);
+        core.warning(`Failed to save cache: ${errorMessage}\n` +
+            `Key: ${inputs.key}\n` +
+            `Verify cache path is writable and storage provider is configured correctly.`);
         return { saved: false, key: inputs.key };
     }
 }
@@ -94053,7 +94061,7 @@ class GCSLockManager {
                 await this.sleep(delay);
                 delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
             }
-            catch (err) {
+            catch (_err) {
                 // Handle transient errors
                 retries++;
                 await this.sleep(delay);
@@ -94498,8 +94506,7 @@ class FileIndexStore {
                 }
                 return rebuiltIndex;
             }
-            // Unknown error - log and propagate
-            core.warning(`Unexpected error loading cache index from ${this.indexPath}: ${error}`);
+            // Unknown error - propagate so the error message becomes the failure reason in the caller
             throw new Error(`Failed to load cache index from ${this.indexPath}: ${error.message || error}`);
         }
     }
@@ -94769,7 +94776,7 @@ async function cleanupTempFiles(archivesDir) {
         }
     }
     catch (err) {
-        core.warning(`Failed to clean up temp files in ${archivesDir}: ${err}`);
+        core.debug(`Failed to clean up temp files in ${archivesDir}: ${err}`);
     }
     return deletedCount;
 }
@@ -95373,18 +95380,29 @@ async function readManifest(archivePath) {
         const manifest = JSON.parse(content);
         // Basic validation
         if (!manifest.version || !manifest.key || !manifest.archiveFilename) {
-            core.warning(`Invalid manifest format: ${manifestPath}`);
+            const missing = [];
+            if (!manifest.version)
+                missing.push('version');
+            if (!manifest.key)
+                missing.push('key');
+            if (!manifest.archiveFilename)
+                missing.push('archiveFilename');
+            core.warning(`Invalid manifest format: ${manifestPath}\n` +
+                `Missing fields: ${missing.join(', ')}\n` +
+                `Cache entry will be ignored. To fix: rm ${manifestPath}`);
             return undefined;
         }
         // Version validation
         if (manifest.version !== constants_1.MANIFEST_VERSION) {
-            core.warning(`Incompatible manifest version: ${manifest.version} (expected: ${constants_1.MANIFEST_VERSION}): ${manifestPath}`);
+            core.warning(`Incompatible manifest version: ${manifest.version} (expected: ${constants_1.MANIFEST_VERSION}): ${manifestPath}\n` +
+                `Cache entry will be ignored. Re-save cache to update to current version.`);
             return undefined;
         }
         return manifest;
     }
     catch (err) {
-        core.warning(`Failed to read manifest ${manifestPath}: ${err}`);
+        core.warning(`Failed to read manifest ${manifestPath}: ${err}\n` +
+            `Cache entry will not be available. Consider removing corrupted file: rm ${manifestPath}`);
         return undefined;
     }
 }
@@ -95908,7 +95926,7 @@ class S3LockManager {
                 await this.sleep(delay);
                 delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
             }
-            catch (err) {
+            catch (_err) {
                 // Handle transient errors
                 retries++;
                 await this.sleep(delay);
@@ -96317,16 +96335,12 @@ function parseTtlDays() {
         return constants_1.DEFAULT_TTL_DAYS;
     }
     const trimmed = value.trim();
-    if (!isStrictInteger(trimmed)) {
-        core.warning(`Invalid ttl-days '${value}'. Must be a valid integer >= 0. Using default of ${constants_1.DEFAULT_TTL_DAYS}.`);
+    if (!isStrictInteger(trimmed) || parseInt(trimmed, 10) < 0) {
+        core.warning(`Invalid ttl-days '${value}'. Must be non-negative integer. Using ${constants_1.DEFAULT_TTL_DAYS}.\n` +
+            `Tip: Use 0 for no expiration.`);
         return constants_1.DEFAULT_TTL_DAYS;
     }
-    const days = parseInt(trimmed, 10);
-    if (days < 0) {
-        core.warning(`Invalid ttl-days '${value}'. Must be >= 0. Using default of ${constants_1.DEFAULT_TTL_DAYS}.`);
-        return constants_1.DEFAULT_TTL_DAYS;
-    }
-    return days;
+    return parseInt(trimmed, 10);
 }
 /**
  * Parse max cache size from input
@@ -96337,16 +96351,12 @@ function parseMaxCacheSizeGb() {
         return constants_1.DEFAULT_MAX_CACHE_SIZE_GB;
     }
     const trimmed = value.trim();
-    if (!isStrictNumber(trimmed)) {
-        core.warning(`Invalid max-cache-size-gb '${value}'. Must be a valid number >= 0. Using default of ${constants_1.DEFAULT_MAX_CACHE_SIZE_GB}.`);
+    if (!isStrictNumber(trimmed) || parseFloat(trimmed) < 0) {
+        core.warning(`Invalid max-cache-size-gb '${value}'. Must be non-negative number. Using ${constants_1.DEFAULT_MAX_CACHE_SIZE_GB}.\n` +
+            `Tip: Use 0 for unlimited cache size.`);
         return constants_1.DEFAULT_MAX_CACHE_SIZE_GB;
     }
-    const size = parseFloat(trimmed);
-    if (size < 0) {
-        core.warning(`Invalid max-cache-size-gb '${value}'. Must be >= 0. Using default of ${constants_1.DEFAULT_MAX_CACHE_SIZE_GB}.`);
-        return constants_1.DEFAULT_MAX_CACHE_SIZE_GB;
-    }
-    return size;
+    return parseFloat(trimmed);
 }
 /**
  * Parse storage provider type
@@ -96409,7 +96419,9 @@ function getInputs() {
     const lookupOnly = core.getBooleanInput(constants_1.Inputs.LookupOnly);
     const saveAlways = core.getBooleanInput(constants_1.Inputs.SaveAlways);
     const storageProvider = parseStorageProvider();
-    const cachePath = core.getInput(constants_1.Inputs.CachePath) || (0, constants_1.getDefaultCachePath)();
+    const cachePathInput = core.getInput(constants_1.Inputs.CachePath);
+    const isExplicitCachePath = !!cachePathInput;
+    const cachePath = cachePathInput || (0, constants_1.getDefaultCachePath)();
     const s3 = parseS3Inputs();
     const gcs = parseGCSInputs();
     const compression = parseCompressionOptions();
@@ -96427,6 +96439,7 @@ function getInputs() {
         saveAlways,
         storageProvider,
         cachePath,
+        isExplicitCachePath,
         s3,
         gcs,
         compression,
@@ -96441,7 +96454,9 @@ function getRestoreInputs() {
     const failOnCacheMiss = core.getBooleanInput(constants_1.Inputs.FailOnCacheMiss);
     const lookupOnly = core.getBooleanInput(constants_1.Inputs.LookupOnly);
     const storageProvider = parseStorageProvider();
-    const cachePath = core.getInput(constants_1.Inputs.CachePath) || (0, constants_1.getDefaultCachePath)();
+    const cachePathInput = core.getInput(constants_1.Inputs.CachePath);
+    const isExplicitCachePath = !!cachePathInput;
+    const cachePath = cachePathInput || (0, constants_1.getDefaultCachePath)();
     const s3 = parseS3Inputs();
     const gcs = parseGCSInputs();
     // Validate provider-specific inputs
@@ -96455,6 +96470,7 @@ function getRestoreInputs() {
         lookupOnly,
         storageProvider,
         cachePath,
+        isExplicitCachePath,
         s3,
         gcs,
     };
@@ -96463,7 +96479,9 @@ function getSaveInputs() {
     const key = core.getInput(constants_1.Inputs.Key, { required: true });
     const paths = core.getInput(constants_1.Inputs.Path, { required: true }).split('\n').filter(Boolean);
     const storageProvider = parseStorageProvider();
-    const cachePath = core.getInput(constants_1.Inputs.CachePath) || (0, constants_1.getDefaultCachePath)();
+    const cachePathInput = core.getInput(constants_1.Inputs.CachePath);
+    const isExplicitCachePath = !!cachePathInput;
+    const cachePath = cachePathInput || (0, constants_1.getDefaultCachePath)();
     const s3 = parseS3Inputs();
     const gcs = parseGCSInputs();
     const compression = parseCompressionOptions();
@@ -96472,7 +96490,18 @@ function getSaveInputs() {
     // Validate provider-specific inputs
     validateS3Inputs(storageProvider, s3);
     validateGCSInputs(storageProvider, gcs);
-    return { key, paths, storageProvider, cachePath, s3, gcs, compression, ttlDays, maxCacheSizeGb };
+    return {
+        key,
+        paths,
+        storageProvider,
+        cachePath,
+        isExplicitCachePath,
+        s3,
+        gcs,
+        compression,
+        ttlDays,
+        maxCacheSizeGb,
+    };
 }
 function getRepoInfo() {
     const repository = process.env.GITHUB_REPOSITORY || '';
